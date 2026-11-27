@@ -75,9 +75,21 @@ jobs:
           curl -LSs "https://raw.githubusercontent.com/Baka-SU/BakaSU/main/kernel/setup.sh" | bash -s main
           K=KernelSU
           if [ "$(git -C $K rev-parse --is-shallow-repository)" = "true" ]; then git -C $K fetch --unshallow; fi
+          echo "BakaSU HEAD: $(git -C $K rev-parse --short HEAD) | total commit: $(git -C $K rev-list --count HEAD)"
+          echo "commit paling awal: $(git -C $K log --reverse --format='%h %cI' | head -n 1)"
+          echo "commit sebelum $BAKASU_BEFORE: $(git -C $K rev-list --count --before="$BAKASU_BEFORE" HEAD)"
+          echo "--- riwayat string module_load_filter (terbaru dulu, maks 8):"
+          git -C $K log -S module_load_filter --format='%h %cI %s' -- kernel | head -n 8 || true
+          echo "--- riwayat string preinit_bootcount (terlama dulu, maks 5):"
+          git -C $K log -S preinit_bootcount --reverse --format='%h %cI %s' -- kernel | head -n 5 || true
           C="$BAKASU_SHA"
           if [ -z "$C" ]; then
-            for c in $(git -C $K rev-list --before="$BAKASU_BEFORE" HEAD | head -n 400); do
+            # Mulai dari induk commit yang pertama kali memasukkan preinit, mundur sampai ketemu
+            # commit yang masih punya module_load_filter dan belum punya preinit.
+            P=$(git -C $K log -S preinit_bootcount --reverse --format=%H -- kernel | head -n 1)
+            START=HEAD
+            if [ -n "$P" ]; then START="$P^"; echo "preinit pertama masuk di: $P, mulai mencari dari induknya"; fi
+            for c in $(git -C $K rev-list $START | head -n 800); do
               if git -C $K grep -q -e module_load_filter $c -- kernel && ! git -C $K grep -q -F -e /metadata/ksu -e preinit_bootcount $c -- kernel; then C=$c; break; fi
             done
           fi
@@ -87,7 +99,9 @@ jobs:
             exit 1
           fi
           git -C $K checkout -q "$C"
-          echo "BakaSU dipakai: $(git -C $K rev-parse HEAD) tanggal $(git -C $K log -1 --format=%cI)"
+          D=$(git -C $K log -1 --format=%cI)
+          echo "BakaSU dipakai: $(git -C $K rev-parse HEAD) tanggal $D"
+          if [ "$(git -C $K log -1 --format=%ct)" -gt "$(date -d "$BAKASU_BEFORE" +%s)" ]; then echo "PERINGATAN: commit ini lebih baru dari waktu build zip asli ($BAKASU_BEFORE)"; fi
       - name: Toolchain
         run: |
           sudo apt-get update && sudo apt-get install -y bc bison flex libssl-dev libelf-dev lld llvm zip unzip cpio rsync curl
