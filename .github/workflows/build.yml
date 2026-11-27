@@ -49,11 +49,27 @@ jobs:
             exit 1
           fi
           echo "Jeinse dipakai: $J ($(git -C /tmp/jeinse log -1 --format=%cI $J))"
-          git -C /tmp/jeinse show "$J:susfs_inline_hook_patches.sh" > /tmp/susfs.sh
-          test -s /tmp/susfs.sh
-          bash /tmp/susfs.sh --check --ref "$J" .
-          bash /tmp/susfs.sh --ref "$J" .
+          git -C /tmp/jeinse checkout -q "$J"
+          SC=/tmp/jeinse/susfs_inline_hook_patches.sh
+          test -s "$SC"
+          echo "--- petunjuk dari skrip (URL dan opsi):"
+          grep -n -E 'curl|wget|raw\.githubusercontent|git clone|--ref|--check|REF=|BRANCH' "$SC" | head -n 30 || true
+          REFARG=""; CHECKARG=""
+          if grep -q -e '--ref' "$SC"; then REFARG="--ref $J"; fi
+          if grep -q -e '--check' "$SC"; then CHECKARG="--check"; fi
+          if [ -z "$REFARG" ]; then
+            # Skrip versi lama tidak punya --ref: kunci unduhan patch ke commit yang sama, bukan main.
+            sed -i -E "s#(realme_sm8250_susfs_patches)/(main|master)#\1/$J#g" "$SC"
+          fi
+          if [ -n "$CHECKARG" ]; then bash "$SC" $CHECKARG $REFARG .; fi
+          bash "$SC" $REFARG .
           git diff --stat | tail -1
+          # Gagal cepat kalau versi SUSFS di source bukan 2.3.0.
+          F=$(grep -rIl 'SUSFS_VERSION' include fs 2>/dev/null | head -n 5)
+          echo "SUSFS_VERSION ada di: $F"
+          test -n "$F" || { echo "GAGAL: SUSFS_VERSION tidak ditemukan di source"; exit 1; }
+          grep -h 'SUSFS_VERSION' $F | head -n 3
+          grep -qF 'v2.3.0' $F || { echo "GAGAL: source SUSFS bukan v2.3.0"; exit 1; }
       - name: BakaSU (versi sebelum preinit)
         run: |
           curl -LSs "https://raw.githubusercontent.com/Baka-SU/BakaSU/main/kernel/setup.sh" | bash -s main
