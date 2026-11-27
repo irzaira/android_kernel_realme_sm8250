@@ -8,8 +8,11 @@ permissions:
   contents: read
 env:
   KERNEL_SHA: 12a4f30d3027b12ce27dec8c72b56b2a570e0812
-  JEINSE_SHA: 47f920782fdb99c149ed998b23059c63609e3d1d
-  BAKASU_SHA: cac1e79355ef451539f5c5ba9dc2bda1c64069de
+  # Kosong = dipilih otomatis agar cocok dengan zip Entropy asli (SUSFS 2.3.0, driver tanpa preinit).
+  JEINSE_SHA: ""
+  BAKASU_SHA: ""
+  # Zip Entropy asli dibuild 7 Okt 2026 05:22 UTC. Driver BakaSU dicari dari commit sebelum waktu ini.
+  BAKASU_BEFORE: "2026-10-07 05:00:00 +0000"
 jobs:
   build:
     runs-on: ubuntu-22.04
@@ -29,19 +32,46 @@ jobs:
             ak3
             ci
           fetch-depth: 1
-      - name: SUSFS patch
+      - name: SUSFS patch (target 2.3.0)
         run: |
           echo "_fork" >> .git/info/exclude
           test -s _fork/ak3/anykernel.sh && test -s _fork/ci/entropy-zip.config
-          curl -fsSL "https://raw.githubusercontent.com/Jeinse/realme_sm8250_susfs_patches/$JEINSE_SHA/susfs_inline_hook_patches.sh" -o /tmp/susfs.sh
-          bash /tmp/susfs.sh --check --ref "$JEINSE_SHA" .
-          bash /tmp/susfs.sh --ref "$JEINSE_SHA" .
+          git clone -q https://github.com/Jeinse/realme_sm8250_susfs_patches.git /tmp/jeinse
+          J="$JEINSE_SHA"
+          if [ -z "$J" ]; then
+            for c in $(git -C /tmp/jeinse rev-list HEAD | head -n 200); do
+              if git -C /tmp/jeinse grep -q -F -e "2.3.0" $c && ! git -C /tmp/jeinse grep -q -F -e "2.4.0" $c; then J=$c; break; fi
+            done
+          fi
+          if [ -z "$J" ]; then
+            echo "GAGAL: tidak ada commit Jeinse yang berisi SUSFS 2.3.0 tanpa 2.4.0. 15 commit terakhir:"
+            git -C /tmp/jeinse log --format='%h %cI %s' -n 15
+            exit 1
+          fi
+          echo "Jeinse dipakai: $J ($(git -C /tmp/jeinse log -1 --format=%cI $J))"
+          git -C /tmp/jeinse show "$J:susfs_inline_hook_patches.sh" > /tmp/susfs.sh
+          test -s /tmp/susfs.sh
+          bash /tmp/susfs.sh --check --ref "$J" .
+          bash /tmp/susfs.sh --ref "$J" .
           git diff --stat | tail -1
-      - name: BakaSU
+      - name: BakaSU (versi sebelum preinit)
         run: |
-          curl -LSs "https://raw.githubusercontent.com/Baka-SU/BakaSU/main/kernel/setup.sh" | bash -s "$BAKASU_SHA"
-          H=$(git -C KernelSU rev-parse HEAD); echo "BakaSU: $H"
-          test "$H" = "$BAKASU_SHA" || { echo "GAGAL: BakaSU tidak di commit pin"; exit 1; }
+          curl -LSs "https://raw.githubusercontent.com/Baka-SU/BakaSU/main/kernel/setup.sh" | bash -s main
+          K=KernelSU
+          if [ "$(git -C $K rev-parse --is-shallow-repository)" = "true" ]; then git -C $K fetch --unshallow; fi
+          C="$BAKASU_SHA"
+          if [ -z "$C" ]; then
+            for c in $(git -C $K rev-list --before="$BAKASU_BEFORE" HEAD | head -n 400); do
+              if git -C $K grep -q -e module_load_filter $c -- kernel && ! git -C $K grep -q -F -e /metadata/ksu -e preinit_bootcount $c -- kernel; then C=$c; break; fi
+            done
+          fi
+          if [ -z "$C" ]; then
+            echo "GAGAL: tidak ada commit BakaSU yang punya module_load_filter dan belum punya preinit. 15 commit terakhir:"
+            git -C $K log --format='%h %cI %s' -n 15
+            exit 1
+          fi
+          git -C $K checkout -q "$C"
+          echo "BakaSU dipakai: $(git -C $K rev-parse HEAD) tanggal $(git -C $K log -1 --format=%cI)"
       - name: Toolchain
         run: |
           sudo apt-get update && sudo apt-get install -y bc bison flex libssl-dev libelf-dev lld llvm zip unzip cpio rsync curl
@@ -57,18 +87,20 @@ jobs:
           S="scripts/config --file out/.config"
           make $MAKE_ARGS vendor/kona-perf_defconfig
           make $MAKE_ARGS vendor/oplus.config
-          $S -e KSU -d KSU_TRACEPOINT_HOOK -d KSU_MANUAL_HOOK -e KSU_SUSFS -d KPROBES -d MODULE_SIG -e KALLSYMS -e KALLSYMS_ALL
+          $S -e KSU -d KSU_TRACEPOINT_HOOK -d KSU_MANUAL_HOOK -e KSU_SUSFS -d KPROBES -d MODULE_SIG -e KALLSYMS -e KALLSYMS_ALL -d FUSE_BPF -d CMA_SYSFS
           for s in $(grep -ohE "^\s*config KSU_SUSFS_[A-Z_0-9]+" drivers/kernelsu/Kconfig | awk '{print $2}'); do $S -e $s; done
           make $MAKE_ARGS olddefconfig
           for c in KSU KSU_SUSFS KALLSYMS KALLSYMS_ALL; do grep -q "^CONFIG_$c=y" out/.config || { echo "GAGAL: $c tidak aktif"; exit 1; }; done
-          for c in KSU_TRACEPOINT_HOOK KSU_MANUAL_HOOK KPROBES MODULE_SIG KPM; do ! grep -q "^CONFIG_$c=y" out/.config || { echo "GAGAL: $c aktif"; exit 1; }; done
+          for c in KSU_TRACEPOINT_HOOK KSU_MANUAL_HOOK KPROBES MODULE_SIG KPM FUSE_BPF; do ! grep -q "^CONFIG_$c=y" out/.config || { echo "GAGAL: $c aktif"; exit 1; }; done
           O=$(grep -ciE '^CONFIG_[A-Za-z0-9_]*OPLUS[A-Za-z0-9_]*=[ym]' out/.config); echo "oplus: $O aktif: $(grep -cE '^CONFIG_[A-Za-z0-9_]+=[ym]' out/.config)"
           test "$O" -ge 31 || { echo "GAGAL: simbol OPLUS kurang"; exit 1; }
           grep -E '^CONFIG_' _fork/ci/entropy-zip.config | sort > /tmp/zip.cfg
           grep -E '^CONFIG_' out/.config | sort > /tmp/ci.cfg
           diff /tmp/zip.cfg /tmp/ci.cfg > out/config-vs-zip.diff || true
-          echo "selisih vs config zip Entropy (< zip, > CI): $(grep -c '^[<>]' out/config-vs-zip.diff) baris"
+          N=$(grep -c '^[<>]' out/config-vs-zip.diff || true)
+          echo "selisih vs config zip Entropy (< zip, > CI): $N baris"
           head -60 out/config-vs-zip.diff
+          test "$N" -le 8 || { echo "GAGAL: config menyimpang terlalu jauh dari zip Entropy"; exit 1; }
       - name: Compile
         run: |
           make $MAKE_ARGS -j$(nproc) > build.log 2>&1 || { tail -n 80 build.log; exit 1; }
@@ -77,15 +109,19 @@ jobs:
           test -s $B/Image && test -s $B/dtbo.img && test -s $B/dtb
           strings -a $B/Image | grep -m1 "Linux version"
           strings -a $B/Image | grep -m1 "susfs is initialized"
-          grep -q -a "susfs is initialized" $B/Image
+          # Sidik jari: Image harus meniru zip Entropy asli (SUSFS 2.3.0, driver lama).
+          grep -q -a "susfs is initialized! version: v2.3.0" $B/Image || { echo "GAGAL: bukan SUSFS v2.3.0"; exit 1; }
+          grep -q -a "module_load_filter: block" $B/Image || { echo "GAGAL: driver tidak punya module_load_filter seperti zip asli"; exit 1; }
+          if grep -q -a "/metadata/ksu/preinit" $B/Image; then echo "GAGAL: driver terlalu baru (ada preinit)"; exit 1; fi
+          echo "Ukuran Image: $(stat -c %s $B/Image) (zip asli: 56731664)"
       - name: Package
         run: |
           B=out/arch/arm64/boot
           D=$(date -u +%Y%m%d-%H%M)
           rm -rf pkg && cp -r _fork/ak3 pkg
           cp $B/Image $B/dtb $B/dtbo.img pkg/
-          (cd pkg && zip -qr9 "../Entropy-1.7-KSU-SUSFS-$D.zip" *)
-          Z=$(ls Entropy-1.7-KSU-SUSFS-*.zip)
+          (cd pkg && zip -qr9 "../Entropy-1.7-BASE-$D.zip" *)
+          Z=$(ls Entropy-1.7-BASE-*.zip)
           ls -l "$Z"
           unzip -l "$Z" | grep -E "Image|dtb|dtbo.img|anykernel.sh|update-binary|vbmeta"
           unzip -p "$Z" anykernel.sh | grep -E "device.name|block=|vbmeta"
@@ -94,7 +130,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: entropy-zip
-          path: Entropy-1.7-KSU-SUSFS-*.zip
+          path: Entropy-1.7-BASE-*.zip
           compression-level: 0
       - name: Upload diagnostik
         if: always()
