@@ -1,0 +1,169 @@
+name: build-kpm
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/build-kpm.yml
+permissions:
+  contents: read
+env:
+  KERNEL_SHA: 12a4f30d3027b12ce27dec8c72b56b2a570e0812
+  JEINSE_SHA: 47f920782fdb99c149ed998b23059c63609e3d1d
+  SUKISU_SHA: 5a3ec4145059ed2c4f22c70a16a28a616e104c33
+  KP_SHA: 1c5b608916357ac86a94cc736e235db1fac4a29d
+jobs:
+  kernel:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout kernel bijoyv9 (pin 12a4f30)
+        uses: actions/checkout@v4
+        with:
+          repository: bijoyv9/android_kernel_realme_sm8250
+          ref: 12a4f30d3027b12ce27dec8c72b56b2a570e0812
+          fetch-depth: 1
+      - name: Checkout ci dari fork
+        uses: actions/checkout@v4
+        with:
+          path: _fork
+          sparse-checkout: |
+            ci
+          fetch-depth: 1
+      - name: SUSFS patch
+        run: |
+          echo "_fork" >> .git/info/exclude
+          curl -fsSL "https://raw.githubusercontent.com/Jeinse/realme_sm8250_susfs_patches/$JEINSE_SHA/susfs_inline_hook_patches.sh" -o /tmp/susfs.sh
+          bash /tmp/susfs.sh --check --ref "$JEINSE_SHA" .
+          bash /tmp/susfs.sh --ref "$JEINSE_SHA" .
+          git diff --stat | tail -1
+      - name: SukiSU-Ultra builtin-new
+        run: |
+          git init -q KernelSU
+          git -C KernelSU remote add origin https://github.com/SukiSU-Ultra/SukiSU-Ultra
+          git -C KernelSU fetch -q --depth 1 origin "$SUKISU_SHA"
+          git -C KernelSU checkout -q FETCH_HEAD
+          H=$(git -C KernelSU rev-parse HEAD); echo "SukiSU-Ultra: $H"
+          test "$H" = "$SUKISU_SHA" || { echo "GAGAL: SukiSU tidak di commit pin"; exit 1; }
+          ln -sfn ../KernelSU/kernel drivers/kernelsu
+          grep -q "kernelsu" drivers/Makefile || printf "\nobj-\$(CONFIG_KSU) += kernelsu/\n" >> drivers/Makefile
+          grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig || sed -i '/endmenu/i\source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+          test -f drivers/kernelsu/Kconfig && tail -n 3 drivers/Makefile && grep -n kernelsu drivers/Kconfig
+      - name: Toolchain
+        run: |
+          sudo apt-get update && sudo apt-get install -y bc bison flex libssl-dev libelf-dev lld llvm zip unzip cpio rsync curl
+          git clone --depth=1 https://gitlab.com/provasishh/clang-20.git tc
+          echo "toolchain commit: $(git -C tc rev-parse HEAD)"
+          test -x tc/clang/bin/clang && test -d tc/aarch64-linux-android-4.9/bin
+          tc/clang/bin/clang --version | head -1
+          tc/clang/bin/clang --version | grep -q "clang version 20" || echo "PERINGATAN: bukan clang 20 (zip Entropy memakai AOSP clang 20.0.0 r547379)"
+          echo "$(pwd)/tc/clang/bin" >> $GITHUB_PATH
+          echo "MAKE_ARGS=O=out ARCH=arm64 LLVM_IAS=1 CROSS_COMPILE=$(pwd)/tc/aarch64-linux-android-4.9/bin/aarch64-linux-android- CLANG_TRIPLE=aarch64-linux-gnu- CC=clang HOSTCC=clang HOSTCXX=clang++ NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip" >> $GITHUB_ENV
+      - name: Config
+        run: |
+          S="scripts/config --file out/.config"
+          make $MAKE_ARGS vendor/kona-perf_defconfig
+          make $MAKE_ARGS vendor/oplus.config
+          $S -e KSU -e KSU_SUSFS -e KPM -d KPROBES -d MODULE_SIG -e KALLSYMS -e KALLSYMS_ALL
+          for s in $(grep -ohE "^\s*config KSU_SUSFS_[A-Z_0-9]+" drivers/kernelsu/Kconfig | awk '{print $2}'); do $S -e $s; done
+          make $MAKE_ARGS olddefconfig
+          for c in KSU KSU_SUSFS KSU_SUSFS_INLINE_HOOK KPM KALLSYMS KALLSYMS_ALL; do grep -q "^CONFIG_$c=y" out/.config || { echo "GAGAL: $c tidak aktif"; exit 1; }; done
+          for c in KPROBES MODULE_SIG; do ! grep -q "^CONFIG_$c=y" out/.config || { echo "GAGAL: $c aktif"; exit 1; }; done
+          grep -E "^(# )?CONFIG_(KSU|KPM|KALLSYMS|MODULE_SIG|KPROBES)" out/.config
+          O=$(grep -ciE '^CONFIG_[A-Za-z0-9_]*OPLUS[A-Za-z0-9_]*=[ym]' out/.config); echo "oplus: $O aktif: $(grep -cE '^CONFIG_[A-Za-z0-9_]+=[ym]' out/.config)"
+          test "$O" -ge 31 || { echo "GAGAL: simbol OPLUS kurang"; exit 1; }
+          grep -E '^CONFIG_' _fork/ci/entropy-zip.config | sort > /tmp/zip.cfg
+          grep -E '^CONFIG_' out/.config | sort > /tmp/ci.cfg
+          diff /tmp/zip.cfg /tmp/ci.cfg > out/config-vs-zip.diff || true
+          echo "selisih vs config zip Entropy (< zip, > CI): $(grep -c '^[<>]' out/config-vs-zip.diff) baris"
+          head -60 out/config-vs-zip.diff
+      - name: Cek cepat driver SukiSU + susfs
+        run: |
+          make $MAKE_ARGS -j$(nproc) prepare scripts > prep.log 2>&1 || { tail -n 60 prep.log; exit 1; }
+          make $MAKE_ARGS -j$(nproc) drivers/kernelsu/ fs/susfs.o > drv.log 2>&1 || { tail -n 100 drv.log; exit 1; }
+          echo "driver SukiSU dan susfs.o terkompilasi"
+      - name: Compile
+        run: |
+          make $MAKE_ARGS -j$(nproc) > build.log 2>&1 || { tail -n 80 build.log; exit 1; }
+          B=out/arch/arm64/boot
+          ls -l $B/Image $B/dtbo.img $B/dtb
+          test -s $B/Image && test -s $B/dtbo.img && test -s $B/dtb
+          strings -a $B/Image | grep -m1 "Linux version"
+          strings -a $B/Image | grep -m1 "susfs is initialized"
+          grep -q -a "susfs is initialized" $B/Image
+          mkdir -p kernel-out && cp $B/Image $B/dtb $B/dtbo.img out/.config out/config-vs-zip.diff kernel-out/
+      - name: Upload hasil kernel
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-out
+          path: kernel-out/*
+          compression-level: 1
+      - name: Upload log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kpm-diag
+          path: |
+            prep.log
+            drv.log
+            build.log
+          if-no-files-found: ignore
+  kpm:
+    needs: kernel
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout ak3 dari fork
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            ak3
+          fetch-depth: 1
+      - name: Ambil KernelPatch (pin)
+        run: |
+          git init -q kp
+          git -C kp remote add origin https://github.com/SukiSU-Nova/SukiSU_KernelPatch_patch
+          git -C kp fetch -q --depth 1 origin "$KP_SHA"
+          git -C kp checkout -q FETCH_HEAD
+          H=$(git -C kp rev-parse HEAD); echo "KernelPatch: $H"
+          test "$H" = "$KP_SHA" || { echo "GAGAL: KernelPatch tidak di commit pin"; exit 1; }
+      - name: Bangun kptools dan kpimg
+        run: |
+          sudo apt-get update && sudo apt-get install -y cmake build-essential gcc-aarch64-linux-gnu zip unzip
+          cmake -S kp/tools -B kp/tools/build && make -C kp/tools/build -j$(nproc)
+          test -x kp/tools/build/kptools
+          cd kp/kernel
+          export TARGET_COMPILE=aarch64-linux-gnu-
+          CFLAGS="-fno-stack-protector -fno-pie -fno-pic -mno-outline-atomics" make -j$(nproc)
+          test -s kpimg
+          ../tools/build/kptools -l -k kpimg | grep -E "version|config|arch"
+          ../tools/build/kptools -l -k kpimg | grep -q "version=0xe00"
+      - uses: actions/download-artifact@v4
+        with:
+          name: kernel-out
+          path: kernel-out
+      - name: Tambal Image dengan KernelPatch
+        run: |
+          SK=$(openssl rand -hex 16)
+          echo "::add-mask::$SK"
+          kp/tools/build/kptools -p -i kernel-out/Image -k kp/kernel/kpimg -s "$SK" -o Image.kp > patch.log 2>&1 || { tail -n 40 patch.log; exit 1; }
+          grep -E "patch done|superkey configured|no symbol" patch.log || true
+          kp/tools/build/kptools -l -i Image.kp | grep -E "patched=|version=|config="
+          kp/tools/build/kptools -l -i Image.kp | grep -q "patched=true"
+          ls -l kernel-out/Image Image.kp
+      - name: Kemas dua zip
+        run: |
+          D=$(date -u +%Y%m%d-%H%M)
+          for V in KPM noKP; do
+            rm -rf pkg && cp -r ak3 pkg
+            cp kernel-out/dtb kernel-out/dtbo.img pkg/
+            if [ "$V" = KPM ]; then cp Image.kp pkg/Image; else cp kernel-out/Image pkg/Image; fi
+            (cd pkg && zip -qr9 "../Entropy-1.7-SukiSU-SUSFS-$V-$D.zip" *)
+          done
+          ls -l Entropy-1.7-SukiSU-SUSFS-*.zip
+          for Z in Entropy-1.7-SukiSU-SUSFS-*.zip; do echo "== $Z"; unzip -l "$Z" | grep -E " Image$| dtb$| dtbo.img$| anykernel.sh$"; done
+      - name: Upload zip flashable
+        uses: actions/upload-artifact@v4
+        with:
+          name: entropy-sukisu-zips
+          path: Entropy-1.7-SukiSU-SUSFS-*.zip
+          compression-level: 0
