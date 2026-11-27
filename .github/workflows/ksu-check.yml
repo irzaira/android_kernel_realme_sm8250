@@ -1,0 +1,21 @@
+name: ksu-check
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/ksu-check.yml
+jobs:
+  check:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - name: Setup ReSukiSU
+        run: curl -LSs "https://raw.githubusercontent.com/ReSukiSU/ReSukiSU/main/kernel/setup.sh" | bash -s main
+      - name: Cek KPM
+        run: |
+          ls -la drivers | grep -i kernelsu || true
+          grep -n -B1 -A8 "config KPM" drivers/kernelsu/Kconfig || echo "TIDAK ADA config KPM"
+          find -L drivers/kernelsu -ipath "*kpm*" -name "*.[ch]" | xargs wc -l | tail -15
+          grep -rn "KPM" drivers/kernelsu/Makefile || true
