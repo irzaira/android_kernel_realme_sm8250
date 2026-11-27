@@ -38,3 +38,14 @@ jobs:
           $M olddefconfig
           grep -E "^CONFIG_(KSU|KPM|KALLSYMS|MODULE_SIG|KPROBES)|SUSFS" out/.config | head -40
           echo "aktif: $(grep -cE '^CONFIG_[A-Za-z0-9_]+=[ym]' out/.config)"
+      - name: Fragmen SUSFS
+        run: |
+          M="make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1"
+          S="scripts/config --file out/.config"
+          $S -e KSU -d KSU_TRACEPOINT_HOOK -d KSU_MANUAL_HOOK -e KSU_SUSFS -d KPROBES -d MODULE_SIG -e KALLSYMS -e KALLSYMS_ALL
+          for s in $(grep -ohE "^\s*config KSU_SUSFS_[A-Z_0-9]+" drivers/kernelsu/Kconfig | awk '{print $2}'); do $S -e $s; done
+          $M olddefconfig
+          grep -E "^(# )?CONFIG_(KSU|KPM|KALLSYMS|MODULE_SIG|KPROBES)" out/.config
+          for c in KSU KSU_SUSFS KALLSYMS KALLSYMS_ALL; do grep -q "^CONFIG_$c=y" out/.config || { echo "GAGAL: $c tidak aktif"; exit 1; }; done
+          for c in KSU_TRACEPOINT_HOOK KSU_MANUAL_HOOK KPROBES MODULE_SIG; do ! grep -q "^CONFIG_$c=y" out/.config || { echo "GAGAL: $c aktif"; exit 1; }; done
+          echo "aktif: $(grep -cE '^CONFIG_[A-Za-z0-9_]+=[ym]' out/.config)"
