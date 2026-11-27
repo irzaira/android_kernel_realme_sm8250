@@ -11,11 +11,14 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 1
-      - name: Setup ReSukiSU
-        run: curl -LSs "https://raw.githubusercontent.com/ReSukiSU/ReSukiSU/main/kernel/setup.sh" | bash -s main
+      - name: Setup SukiSU-Ultra
+        run: curl -LSs "https://raw.githubusercontent.com/SukiSU-Ultra/SukiSU-Ultra/main/kernel/setup.sh" | bash -s main
       - name: Cek KPM
         run: |
-          ls -la drivers | grep -i kernelsu || true
-          grep -n -B1 -A8 "config KPM" drivers/kernelsu/Kconfig || echo "TIDAK ADA config KPM"
-          find -L drivers/kernelsu -ipath "*kpm*" -name "*.[ch]" | xargs wc -l | tail -15
-          grep -rn "KPM" drivers/kernelsu/Makefile || true
+          grep -n -A6 "config KPM" drivers/kernelsu/Kconfig || echo "TIDAK ADA config KPM"
+          echo "== definisi bridge"
+          grep -RIn "sukisu_kpm_bridge" drivers/kernelsu/ --include=*.c | head -10 || true
+          echo "== Makefile"
+          grep -Rn -i "kpm\|extension" drivers/kernelsu/Makefile drivers/kernelsu/*/Makefile 2>/dev/null | head -15 || true
+          echo "== ukuran"
+          find -L drivers/kernelsu -ipath "*kpm*" -name "*.[ch]" | xargs wc -l | tail -12
