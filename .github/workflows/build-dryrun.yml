@@ -1,0 +1,40 @@
+name: build-dryrun
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/build-dryrun.yml
+env:
+  JEINSE_SHA: 47f920782fdb99c149ed998b23059c63609e3d1d
+jobs:
+  dry:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: bijoyv9/android_kernel_realme_sm8250
+          ref: 12a4f30d3027b12ce27dec8c72b56b2a570e0812
+          fetch-depth: 1
+      - name: SUSFS patch
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/Jeinse/realme_sm8250_susfs_patches/$JEINSE_SHA/susfs_inline_hook_patches.sh" -o /tmp/susfs.sh
+          bash /tmp/susfs.sh --check --ref "$JEINSE_SHA" .
+          bash /tmp/susfs.sh --ref "$JEINSE_SHA" .
+          git status --short | head -30
+          git diff --stat | tail -5
+      - name: BakaSU
+        run: |
+          curl -LSs "https://raw.githubusercontent.com/Baka-SU/BakaSU/main/kernel/setup.sh" | bash -s main
+          git -C KernelSU rev-parse HEAD
+          grep -n "^config" drivers/kernelsu/Kconfig | head -40
+      - name: Config
+        run: |
+          sudo apt-get update && sudo apt-get install -y bc bison flex libssl-dev clang lld llvm
+          mkdir -p out
+          M="make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1"
+          $M vendor/kona-perf_defconfig
+          $M vendor/oplus.config
+          scripts/config --file out/.config -e KSU -d KPROBES
+          $M olddefconfig
+          grep -E "^CONFIG_(KSU|KPM|KALLSYMS|MODULE_SIG|KPROBES)|SUSFS" out/.config | head -40
+          echo "aktif: $(grep -cE '^CONFIG_[A-Za-z0-9_]+=[ym]' out/.config)"
