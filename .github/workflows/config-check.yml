@@ -1,0 +1,53 @@
+name: Config Check (Entropy-1.7)
+
+on:
+  push:
+    branches: [ Entropy-1.7 ]
+  workflow_dispatch:
+
+jobs:
+  config:
+    runs-on: ubuntu-22.04
+
+    steps:
+    - name: Checkout kernel source
+      uses: actions/checkout@v4
+
+    - name: Install dependencies
+      run: |
+        sudo apt update
+        sudo apt install -y \
+          bc bison build-essential flex git \
+          libssl-dev libelf-dev lld llvm \
+          python3 python-is-python3 \
+          zip unzip cpio rsync curl \
+          gcc g++ \
+          binutils-aarch64-linux-gnu
+
+    - name: Clone Clang 20
+      run: |
+        git clone --depth=1 https://gitlab.com/provasishh/clang-20.git tc
+
+    - name: Generate .config
+      run: |
+        set -eo pipefail
+        export ARCH=arm64
+        export OUT_DIR=$(pwd)/out
+        export CROSS_COMPILE=$(pwd)/tc/aarch64-linux-android-4.9/bin/aarch64-linux-android-
+        export CLANG_TRIPLE=aarch64-linux-gnu-
+        export PATH="$(pwd)/tc/clang/bin:$PATH"
+
+        MAKE_ARGS="O=${OUT_DIR} ARCH=${ARCH} LLVM_IAS=1 CROSS_COMPILE=${CROSS_COMPILE} CC=clang HOSTCC=clang HOSTCXX=clang++ NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip"
+
+        make ${MAKE_ARGS} vendor/kona-perf_defconfig
+
+        echo "== Ringkasan .config =="
+        echo "Total simbol aktif : $(grep -c -E '^CONFIG_.*=[ym]$' out/.config)"
+        echo "Simbol OPLUS       : $(grep -c -E '^CONFIG_.*OPLUS.*=[ym]$' out/.config)"
+        grep -E '^(# )?CONFIG_(LTO_CLANG|CFI_CLANG|SHADOW_CALL_STACK|KSU|KPM|KPROBES|KALLSYMS|KALLSYMS_ALL|MODULE_SIG|DM_VERITY|MODVERSIONS|LOCALVERSION)[= ]' out/.config || true
+
+    - name: Upload .config
+      uses: actions/upload-artifact@v4
+      with:
+        name: entropy-dot-config
+        path: out/.config
