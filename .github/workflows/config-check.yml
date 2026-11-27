@@ -1,53 +1,36 @@
-name: Config Check (Entropy-1.7)
-
+name: config-check
 on:
-  push:
-    branches: [ Entropy-1.7 ]
   workflow_dispatch:
-
+  push:
+    paths:
+      - .github/workflows/config-check.yml
 jobs:
-  config:
+  check:
     runs-on: ubuntu-22.04
-
     steps:
-    - name: Checkout kernel source
-      uses: actions/checkout@v4
-
-    - name: Install dependencies
-      run: |
-        sudo apt update
-        sudo apt install -y \
-          bc bison build-essential flex git \
-          libssl-dev libelf-dev lld llvm \
-          python3 python-is-python3 \
-          zip unzip cpio rsync curl \
-          gcc g++ \
-          binutils-aarch64-linux-gnu
-
-    - name: Clone Clang 20
-      run: |
-        git clone --depth=1 https://gitlab.com/provasishh/clang-20.git tc
-
-    - name: Generate .config
-      run: |
-        set -eo pipefail
-        export ARCH=arm64
-        export OUT_DIR=$(pwd)/out
-        export CROSS_COMPILE=$(pwd)/tc/aarch64-linux-android-4.9/bin/aarch64-linux-android-
-        export CLANG_TRIPLE=aarch64-linux-gnu-
-        export PATH="$(pwd)/tc/clang/bin:$PATH"
-
-        MAKE_ARGS="O=${OUT_DIR} ARCH=${ARCH} LLVM_IAS=1 CROSS_COMPILE=${CROSS_COMPILE} CC=clang HOSTCC=clang HOSTCXX=clang++ NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip"
-
-        make ${MAKE_ARGS} vendor/kona-perf_defconfig
-
-        echo "== Ringkasan .config =="
-        echo "Total simbol aktif : $(grep -c -E '^CONFIG_.*=[ym]$' out/.config)"
-        echo "Simbol OPLUS       : $(grep -c -E '^CONFIG_.*OPLUS.*=[ym]$' out/.config)"
-        grep -E '^(# )?CONFIG_(LTO_CLANG|CFI_CLANG|SHADOW_CALL_STACK|KSU|KPM|KPROBES|KALLSYMS|KALLSYMS_ALL|MODULE_SIG|DM_VERITY|MODVERSIONS|LOCALVERSION)[= ]' out/.config || true
-
-    - name: Upload .config
-      uses: actions/upload-artifact@v4
-      with:
-        name: entropy-dot-config
-        path: out/.config
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - name: Install deps
+        run: sudo apt-get update && sudo apt-get install -y bc bison flex libssl-dev clang lld llvm
+      - name: Generate config
+        run: |
+          mkdir -p out
+          M="make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1"
+          $M vendor/kona-perf_defconfig
+          cp out/.config out/entropy-config-defconfig-only.txt
+          $M vendor/oplus.config
+          $M olddefconfig
+          cp out/.config out/entropy-config.txt
+      - name: Summary
+        run: |
+          for f in out/entropy-config-defconfig-only.txt out/entropy-config.txt; do
+            echo "== $f"
+            echo "aktif: $(grep -cE '^CONFIG_[A-Za-z0-9_]+=[ym]' $f)"
+            echo "oplus: $(grep -ciE '^CONFIG_[A-Za-z0-9_]*OPLUS[A-Za-z0-9_]*=[ym]' $f)"
+          done
+          grep -E '^(CONFIG_MODULE_SIG|CONFIG_KALLSYMS|CONFIG_KALLSYMS_ALL|CONFIG_KPROBES|CONFIG_DM_VERITY|CONFIG_MODVERSIONS)[= ]' out/entropy-config.txt || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: entropy-config
+          path: out/*.txt
