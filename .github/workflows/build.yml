@@ -1,0 +1,109 @@
+name: build
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/build.yml
+permissions:
+  contents: read
+env:
+  KERNEL_SHA: 12a4f30d3027b12ce27dec8c72b56b2a570e0812
+  JEINSE_SHA: 47f920782fdb99c149ed998b23059c63609e3d1d
+  BAKASU_SHA: cac1e79355ef451539f5c5ba9dc2bda1c64069de
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout kernel bijoyv9 (pin 12a4f30)
+        uses: actions/checkout@v4
+        with:
+          repository: bijoyv9/android_kernel_realme_sm8250
+          ref: 12a4f30d3027b12ce27dec8c72b56b2a570e0812
+          fetch-depth: 1
+      - name: Checkout ak3 dan ci dari fork
+        uses: actions/checkout@v4
+        with:
+          path: _fork
+          sparse-checkout: |
+            ak3
+            ci
+          fetch-depth: 1
+      - name: SUSFS patch
+        run: |
+          echo "_fork" >> .git/info/exclude
+          test -s _fork/ak3/anykernel.sh && test -s _fork/ci/entropy-zip.config
+          curl -fsSL "https://raw.githubusercontent.com/Jeinse/realme_sm8250_susfs_patches/$JEINSE_SHA/susfs_inline_hook_patches.sh" -o /tmp/susfs.sh
+          bash /tmp/susfs.sh --check --ref "$JEINSE_SHA" .
+          bash /tmp/susfs.sh --ref "$JEINSE_SHA" .
+          git diff --stat | tail -1
+      - name: BakaSU
+        run: |
+          curl -LSs "https://raw.githubusercontent.com/Baka-SU/BakaSU/main/kernel/setup.sh" | bash -s "$BAKASU_SHA"
+          H=$(git -C KernelSU rev-parse HEAD); echo "BakaSU: $H"
+          test "$H" = "$BAKASU_SHA" || { echo "GAGAL: BakaSU tidak di commit pin"; exit 1; }
+      - name: Toolchain
+        run: |
+          sudo apt-get update && sudo apt-get install -y bc bison flex libssl-dev libelf-dev lld llvm zip unzip cpio rsync curl
+          git clone --depth=1 https://gitlab.com/provasishh/clang-20.git tc
+          echo "toolchain commit: $(git -C tc rev-parse HEAD)"
+          test -x tc/clang/bin/clang && test -d tc/aarch64-linux-android-4.9/bin
+          tc/clang/bin/clang --version | head -1
+          tc/clang/bin/clang --version | grep -q "clang version 20" || echo "PERINGATAN: bukan clang 20 (zip Entropy memakai AOSP clang 20.0.0 r547379)"
+          echo "$(pwd)/tc/clang/bin" >> $GITHUB_PATH
+          echo "MAKE_ARGS=O=out ARCH=arm64 LLVM_IAS=1 CROSS_COMPILE=$(pwd)/tc/aarch64-linux-android-4.9/bin/aarch64-linux-android- CLANG_TRIPLE=aarch64-linux-gnu- CC=clang HOSTCC=clang HOSTCXX=clang++ NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip" >> $GITHUB_ENV
+      - name: Config
+        run: |
+          S="scripts/config --file out/.config"
+          make $MAKE_ARGS vendor/kona-perf_defconfig
+          make $MAKE_ARGS vendor/oplus.config
+          $S -e KSU -d KSU_TRACEPOINT_HOOK -d KSU_MANUAL_HOOK -e KSU_SUSFS -d KPROBES -d MODULE_SIG -e KALLSYMS -e KALLSYMS_ALL
+          for s in $(grep -ohE "^\s*config KSU_SUSFS_[A-Z_0-9]+" drivers/kernelsu/Kconfig | awk '{print $2}'); do $S -e $s; done
+          make $MAKE_ARGS olddefconfig
+          for c in KSU KSU_SUSFS KALLSYMS KALLSYMS_ALL; do grep -q "^CONFIG_$c=y" out/.config || { echo "GAGAL: $c tidak aktif"; exit 1; }; done
+          for c in KSU_TRACEPOINT_HOOK KSU_MANUAL_HOOK KPROBES MODULE_SIG KPM; do ! grep -q "^CONFIG_$c=y" out/.config || { echo "GAGAL: $c aktif"; exit 1; }; done
+          O=$(grep -ciE '^CONFIG_[A-Za-z0-9_]*OPLUS[A-Za-z0-9_]*=[ym]' out/.config); echo "oplus: $O aktif: $(grep -cE '^CONFIG_[A-Za-z0-9_]+=[ym]' out/.config)"
+          test "$O" -ge 31 || { echo "GAGAL: simbol OPLUS kurang"; exit 1; }
+          grep -E '^CONFIG_' _fork/ci/entropy-zip.config | sort > /tmp/zip.cfg
+          grep -E '^CONFIG_' out/.config | sort > /tmp/ci.cfg
+          diff /tmp/zip.cfg /tmp/ci.cfg > out/config-vs-zip.diff || true
+          echo "selisih vs config zip Entropy (< zip, > CI): $(grep -c '^[<>]' out/config-vs-zip.diff) baris"
+          head -60 out/config-vs-zip.diff
+      - name: Compile
+        run: |
+          make $MAKE_ARGS -j$(nproc) > build.log 2>&1 || { tail -n 80 build.log; exit 1; }
+          B=out/arch/arm64/boot
+          ls -l $B/Image $B/dtbo.img $B/dtb
+          test -s $B/Image && test -s $B/dtbo.img && test -s $B/dtb
+          strings -a $B/Image | grep -m1 "Linux version"
+          strings -a $B/Image | grep -m1 "susfs is initialized"
+          grep -q -a "susfs is initialized" $B/Image
+      - name: Package
+        run: |
+          B=out/arch/arm64/boot
+          D=$(date -u +%Y%m%d-%H%M)
+          rm -rf pkg && cp -r _fork/ak3 pkg
+          cp $B/Image $B/dtb $B/dtbo.img pkg/
+          (cd pkg && zip -qr9 "../Entropy-1.7-KSU-SUSFS-$D.zip" *)
+          Z=$(ls Entropy-1.7-KSU-SUSFS-*.zip)
+          ls -l "$Z"
+          unzip -l "$Z" | grep -E "Image|dtb|dtbo.img|anykernel.sh|update-binary|vbmeta"
+          unzip -p "$Z" anykernel.sh | grep -E "device.name|block=|vbmeta"
+          cp out/.config entropy-ci.config
+      - name: Upload zip flashable
+        uses: actions/upload-artifact@v4
+        with:
+          name: entropy-zip
+          path: Entropy-1.7-KSU-SUSFS-*.zip
+          compression-level: 0
+      - name: Upload diagnostik
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: entropy-diag
+          path: |
+            entropy-ci.config
+            out/.config
+            out/config-vs-zip.diff
+            build.log
+          if-no-files-found: ignore
